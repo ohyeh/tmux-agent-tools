@@ -29,7 +29,7 @@ take precedence over profile values.
 | `prefix` | tmux session prefix | `prefix=gemini-cli` |
 | `launch_flags` | flags appended at launch; the durable per-CLI mechanism for a default model (e.g. `--model`). For a one-run override use `start --model <m>` instead. | `launch_flags=--yolo --model gpt-5-codex` |
 | `resume_keyword` | resume subcommand/flag | `resume_keyword=--resume` |
-| `heuristic_family` | `claude`, `codex`, or `generic` pane-heuristic baseline | `heuristic_family=generic` |
+| `heuristic_family` | `claude`, `codex`, or `generic` pane-heuristic baseline. For `mcp__tmux-agent__assign` it also says how a `bin` that is not a proven program name (a wrapper script on PATH) takes its task on hc: `claude` or `codex` reaches hc, `generic` stays on tmux | `heuristic_family=generic` |
 | `usage_kind` | usage text label | `usage_kind=CLI` |
 | `approval` | `prompt` (default) or `auto`; controls profile-level approval behavior | `approval=prompt` |
 | `result_required_fields` | comma-separated default required fields for `result wait-required` | `result_required_fields=status,summary` |

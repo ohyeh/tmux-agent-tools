@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Mod: `mcp__tmux-agent__assign` reads the profile's `heuristic_family` when its `bin` is not a proven program name. A profile whose `bin` is a wrapper of claude or codex and that says `heuristic_family=claude` (or `codex`) now starts on hc and shows in herdr, instead of falling back to tmux. A `generic` family or none still falls back. The `codex` `--no-daemon` flag follows the same resolved family. Before, the list matched the `bin` name only, so a wrapper of claude on PATH never reached hc. A `bin` given as an absolute path still falls back to tmux (the PATH lookup does not take one).
+- Verified (2026-12-08, working tree loaded with `claude --plugin-dir mods/tmux-agent`, installed mod switched off for that launch only): `assign` with a profile of `bin=<claude wrapper on PATH>` and `heuristic_family=claude` returned `launched "…" as hc t…, backend hc … a tab in the Herdr space "workers"`, and the worker answered its probe line on its pinned model. A profile with `bin=claude` still went to hc and answered.
+- Not verified: the same `assign` through an installed release; `heuristic_family=codex` on a wrapper.
+
 ## v0.57.3 - 2026-11-28
 
 - Tests: the unit, contract and smoke suites are removed: `mods/tmux-agent/tests/`, `mcp-adapter/test/`, the `*.contract|race|recover.node.ts` files, `lib/fixtures/`, `check-tmux-socket-isolation`, and every `scripts/test-*-smoke` but `test-version-sync-smoke` (it reads the real version files and rebuilds the real bundle). Owner: 「smoke 只是 fixture， 為啥不刪 浪費人力」「我們追求的真實的 e2e 可以用便宜模型測啊」. `AGENTS.md` and `docs/wiki/Contributing.md` now say: prove a change on the real system with workers on a cheap model.

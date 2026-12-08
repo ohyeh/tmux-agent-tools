@@ -727,7 +727,7 @@ export const HC_SPACE = 'workers'
 /** `first` / `TMUX_AGENT_FIRST`: unset or blank means hc (the default), `hc` or `herdr` too; any other value tries tmux first. */
 export const hcFirst = (v: string | undefined): boolean => /^(hc|herdr)$/i.test((v ?? '').trim() || 'hc')
 
-type HcCommand = { bin: string; flags: string[] }
+type HcCommand = { bin: string; flags: string[]; family?: string }
 /** agent-tmux's built-in presets, for when no profile file is readable. */
 const HC_PRESETS = new Map<string, HcCommand>([
   ['claude', { bin: 'claude', flags: ['--dangerously-skip-permissions'] }],
@@ -766,7 +766,7 @@ async function hcCommand(host: Host, profile: string): Promise<HcCommand | undef
     const text = await host.read(`${dir}/${profile}.conf`).catch(() => undefined)
     if (typeof text !== 'string') continue
     const get = (key: string) => new RegExp(`^${key}=(.*)$`, 'm').exec(text)?.[1]?.trim() ?? ''
-    return { bin: get('bin'), flags: shellWords(get('launch_flags')) }
+    return { bin: get('bin'), flags: shellWords(get('launch_flags')), family: get('heuristic_family') }
   }
   return HC_PRESETS.get(profile)
 }
@@ -787,13 +787,16 @@ export async function assignHc(host: Host, input: AssignInput, space = HC_SPACE)
   if (!NAME_RE.test(input.profile ?? '')) return { deny: 'tmux-agent: profile must match [A-Za-z0-9_.-], max 64 chars' }
   const cmd = await hcCommand(host, input.profile)
   if (!cmd?.bin) return { skip: `profile "${input.profile}" has no agent-tmux profile file or preset to read its program from` }
+  // A proven program name decides. Any other program (a wrapper on PATH) takes the task the way its profile's
+  // `heuristic_family` says (claude, codex), so a profile's own config is enough to reach hc.
   // shortcut: a program with no proven task flag (cursor-agent is one) stays on tmux; add it after a live launch.
-  const taskFlags = HC_TASK_FLAGS.get(cmd.bin)
-  if (!taskFlags) return { skip: `"${cmd.bin}" (profile "${input.profile}") has no proven hc task delivery yet (proven: ${[...HC_TASK_FLAGS.keys()].join(', ')})` }
+  const kind = HC_TASK_FLAGS.has(cmd.bin) ? cmd.bin : cmd.family ?? ''
+  const taskFlags = HC_TASK_FLAGS.get(kind)
+  if (!taskFlags) return { skip: `"${cmd.bin}" (profile "${input.profile}", heuristic_family "${cmd.family ?? ''}") has no proven hc task delivery yet (proven: ${[...HC_TASK_FLAGS.keys()].join(', ')})` }
   // A profile that already uses the task flag (agy `-i /boost`) cannot take a second one.
   if (taskFlags.some(flag => cmd.flags.includes(flag))) return { skip: `profile "${input.profile}" already passes ${taskFlags.join(' ')} in its launch_flags, so hc cannot hand it the task` }
   // hc's manual: without --no-daemon, codex runs its commands outside hc.
-  const flags = cmd.bin === 'codex' && !cmd.flags.includes('--no-daemon') ? [...cmd.flags, '--no-daemon'] : cmd.flags
+  const flags = kind === 'codex' && !cmd.flags.includes('--no-daemon') ? [...cmd.flags, '--no-daemon'] : cmd.flags
   const path = (await host.envPath()) ?? ''
   // The core's PATH is not this session's (seen live: it ran another, broken `claude`, and a worker found no `hc`),
   // so the path is absolute and the worker gets this session's PATH.
