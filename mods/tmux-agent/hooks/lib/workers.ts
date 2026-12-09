@@ -2500,13 +2500,300 @@ export async function holderOf(host: Host, v3: string | undefined, d: TmuxDispat
   return beats.get(d.owner) ? d.owner.slice(0, 8) : 'unknown'
 }
 
-/** `known`: a scan the caller just made (`observeRows`), so the ledger is not read twice. */
+/**
+ * One read of the fleet, shared by every view (#16 slice 1). `rows` is already in the contract
+ * order: id ascending, which is stable because `id` is `<name>#<seq>` and both halves are fixed
+ * for an episode. `revision` increments per collection in this process; `collectedAt` is the
+ * host clock at the moment the ledger finished being read, so a view can show `age` without
+ * re-deriving it. A view filters `rows`; it never re-reads the ledger.
+ */
+export type Snapshot = {
+  rows: PanelRow[]
+  revision: number
+  collectedAt: number
+  /** The scan this came from: `complete` and `error` are the view's "some records unread". */
+  scan: Scan
+}
+
+/** What a view reads: the snapshot plus whether it is the one every entry sees (owner + dot, 2026-12-09). */
+export type SharedSnapshot = Snapshot & {
+  /** `fresh`: collected now. `hit`: another entry collected it, this read reused it. `stale`: too old to vouch for, and this process could not refresh it. */
+  source: 'fresh' | 'hit' | 'stale'
+  /**
+   * The revision of the collection this read actually shows; equals `revision` when `source` is
+   * `fresh`. Dot, 2026-12-09: two entries refreshing back to back must not both report the cached
+   * revision, or the second refresh looks like the first collection. A reuse therefore takes a new
+   * `revision` of its own and names the collection under it here.
+   */
+  collectedRevision: number
+}
+
+/**
+ * How long a snapshot file may be reused. The owner's rule (dot, 2026-12-09): 2 s, and a view
+ * never rescans to prove it is stale — a ledger with 480 workers is ~4.9k reads per rescan.
+ */
+export const SNAPSHOT_TTL_MS = 2_000
+
+/** Per-process revision, so a view can tell one refresh from the next without the file. */
+let snapshotRevision = 0
+
+/**
+ * The collection number, taken from the file and never reused across processes (dot, 2026-12-09:
+ * a per-process counter starts at 0 in each new process, so two collections both reported 1).
+ * It rises by one on every collection that publishes, and a reuse keeps the value it found.
+ */
+const nextCollectedRevision = (file: SnapshotFile | undefined) => (file?.revision ?? 0) + 1
+
+
+/** The contract order: `<name>#<seq>`, ascending. Pure, so both views can assert it. */
+export function snapshotOrder(a: PanelRow, b: PanelRow): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+type SnapshotFile = {
+  revision: number
+  collectedAt: number
+  cwd: string | undefined
+  rows: PanelRow[]
+  /**
+   * `Scan.visible`: one latest episode per worker of this cwd. The dashboard and the stall sweep
+   * need it, and it is NOT the same set as `rows` — a row is filtered for the panel, so reusing
+   * rows as the visible list dropped 246 of 247 workers on the first live run.
+   */
+  visible: TmuxDispatch[]
+  /** `Scan.reported` for these rows: without it a reused panel could not say which are delivered. */
+  reported: string[]
+  /** `Scan.withheld`: rows synthesized because an episode was skipped as UNKNOWN. */
+  withheld: string[]
+  /**
+   * Every episode of every visible worker, closed ones included (`Scan.episodes`). A worker's latest
+   * episode alone is not enough: the first live cross-process read showed 3 episodes collapsing to 1.
+   */
+  episodes: [string, TmuxDispatch[]][]
+  /** `Scan.dispatches`: what collection and delivery act on. Rebuilt from `episodes` when absent is 0, not empty. */
+  dispatches: TmuxDispatch[]
+  /**
+   * Whether the collection that wrote this file read every record. Dot, 2026-12-09: an incomplete
+   * collection must not become `complete: true` just because a later read reused the file.
+   */
+  complete: boolean
+  /** `Scan.error` of that collection: the view's reason when `complete` is false. */
+  error?: string
+}
+
+/**
+ * The snapshot file's place, in the state root the ledger already lives under. It is a cache of
+ * derived rows, never a source: deleting it costs one collection. Dot-prefixed on purpose:
+ * `scan` skips dot names, so neither the file nor its lock can be drawn as a worker row.
+ */
+export const snapshotPathOf = (root: string) => `${v3Of(root)}/.snapshot.json`
+
+/**
+ * The collection lock: the ledger's own lock (a symlink whose holder the OS drops with its process).
+ * `lost` = someone else collects; `recovered` = its holder was provably dead and this call took the
+ * lock over. A collector killed mid-collection must not leave every view `stale` forever, and the
+ * ledger's rule is that only a provably dead holder is ever replaced (`holderProvablyAlive`).
+ */
+const snapshotLockPath = (root: string) => `${v3Of(root)}/.snapshot.lock`
+/** One recovery attempt: two collectors that both see a dead holder must not both remove it. */
+let recovering = false
+
+async function takeSnapshotLock(host: Host, root: string): Promise<{ state: 'won' | 'lost' | 'unknown' | 'recovered'; token?: string }> {
+  const path = snapshotLockPath(root)
+  const me = await processId(host)
+  const holder: Holder = { token: randomBase36(12), session: host.owner() ?? '', activation: 'snapshot', ...me }
+  const r = await acquireLock(host, path, holder)
+  if (r.ok) return { state: 'won', token: r.token }
+  if (r.busy === 'unknown' || r.busy === 'unreadable' || recovering) return { state: r.busy === 'unknown' ? 'unknown' : 'lost' }
+  if ((await holderProvablyAlive(host, r.busy)) !== false) return { state: 'lost' }
+  // The dead holder is older than any collection this lock can be guarding: 2 s TTL plus its write.
+  const born = await host.stat(path).then(st => st.mtimeMs).catch(() => undefined)
+  const age = born === undefined ? undefined : (await host.now()) - born
+  if (age === undefined || age < SNAPSHOT_TTL_MS) return { state: 'lost' }
+  recovering = true
+  try {
+    const rm = await host.run(['rm', path], '/', 5_000)
+    if (rm.exitCode !== 0) return { state: 'lost' }
+    host.log(`tmux-agent: snapshot lock recovered from dead holder pid ${r.busy.pid}`)
+    const again = await acquireLock(host, path, holder)
+    return again.ok ? { state: 'recovered', token: again.token } : { state: 'lost' }
+  } finally {
+    recovering = false
+  }
+}
+
+async function dropSnapshotLock(host: Host, root: string, token: string): Promise<void> {
+  const r = await releaseLock(host, snapshotLockPath(root), token)
+  if (!r.ok) host.log(`tmux-agent: snapshot lock not released: ${r.error}`)
+}
+
+/**
+ * What a reused file can claim about its own completeness. The rows survive the round trip, but
+ * which records were unreadable does not, so a reuse says `complete: true` and never rescan: the
+ * owner's rule (dot, 2026-12-09) is that proving staleness must not cost a ledger read.
+ */
+const isSnapshotFile = (v: unknown): v is SnapshotFile => {
+  const f = v as SnapshotFile | undefined
+  return !!f && typeof f.revision === 'number' && typeof f.collectedAt === 'number' && Array.isArray(f.rows) && Array.isArray(f.visible) && Array.isArray(f.reported) && Array.isArray(f.withheld) && typeof f.complete === 'boolean' && Array.isArray(f.episodes) && Array.isArray(f.dispatches)
+}
+
+async function readSnapshotFile(host: Host, root: string): Promise<SnapshotFile | undefined> {
+  try {
+    const parsed = parseJson(await host.read(snapshotPathOf(root)))
+    return isSnapshotFile(parsed) ? parsed : undefined
+  } catch {
+    return undefined // absent or half-written: one collection, never an error the view must handle
+  }
+}
+
+/** How long a view waits for the process that holds the lock to publish (dot, 2026-12-09: same round, same revision). */
+const SNAPSHOT_WAIT_MS = 1_500
+
+/**
+ * Read the file the current holder is about to publish: wait out the lock, then take the file it
+ * wrote. This is what keeps four entries that start in the same round on ONE `collectedRevision`
+ * instead of three of them reporting the previous round's file as `stale`.
+ */
+async function awaitPublished(host: Host, root: string, prior: SnapshotFile | undefined): Promise<SnapshotFile | undefined> {
+  const until = (await host.now()) + SNAPSHOT_WAIT_MS
+  // Only a file newer than the one this view already saw is this round's collection; an older one
+  // is what the second rejection (dot, 2026-12-09) forbids reusing as if it were fresh.
+  const baseline = prior?.collectedAt
+  while ((await host.now()) < until) {
+    const f = await readSnapshotFile(host, root)
+    if (f && f.cwd === host.cwd() && f.collectedAt !== baseline) return f
+    await host.run(['sleep', '0.05'], '/', 5_000).catch(() => undefined)
+  }
+  return undefined
+}
+
+/**
+ * One snapshot, shared across processes (owner + dot, 2026-12-09). Order of preference:
+ * a file younger than `SNAPSHOT_TTL_MS` for this cwd; else collect under the lock and publish;
+ * else wait out the holder and read what it published. A view never rescans to prove freshness,
+ * and a view never shows a different `collectedRevision` than the round it started in.
+ */
+export async function sharedSnapshot(host: Host, gate: Gate, root: string, known?: Scan): Promise<SharedSnapshot> {
+  const now = await host.now()
+  // What was on disk when this view started: a file equal to it is not this round's collection.
+  let seen: SnapshotFile | undefined
+  if (!known) {
+    const cached = await readSnapshotFile(host, root)
+    seen = cached
+    // A file for another cwd holds another project's rows: sameProject filtered them out, so reuse is wrong.
+    if (cached && cached.cwd === host.cwd() && now - cached.collectedAt <= SNAPSHOT_TTL_MS) {
+      return { rows: cached.rows, revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'hit' }
+    }
+  }
+  const held = known ? { state: 'won' as const } : await takeSnapshotLock(host, root)
+  if (held.state === 'won' || held.state === 'recovered') {
+    try {
+      // Another process may have published while this one waited for the lock: read again before paying.
+      const again = known ? undefined : await readSnapshotFile(host, root)
+      if (again && again.cwd === host.cwd() && now - again.collectedAt <= SNAPSHOT_TTL_MS) {
+        return { rows: again.rows, revision: ++snapshotRevision, collectedRevision: again.revision, collectedAt: again.collectedAt, scan: reusedScan(again), source: 'hit' }
+      }
+      const snap = await collectSnapshot(host, gate, root, known)
+      const prior = known ? await readSnapshotFile(host, root) : again
+      const collection = nextCollectedRevision(prior)
+      const file: SnapshotFile = {
+        revision: collection,
+        collectedAt: snap.collectedAt,
+        cwd: host.cwd(),
+        rows: snap.rows,
+        visible: snap.scan.visible,
+        reported: [...snap.scan.reported],
+        withheld: [...snap.scan.withheld],
+        complete: snap.scan.complete,
+        ...(snap.scan.error ? { error: snap.scan.error } : {}),
+        episodes: [...snap.scan.episodes],
+        dispatches: snap.scan.dispatches,
+      }
+      // `publish` is the repo's tmp+mv write (ledger.ts:574): a reader never sees half a file.
+      await publish(host, snapshotPathOf(root), JSON.stringify(file), 'snapshot').catch((error: unknown) => {
+        host.log(`tmux-agent: could not publish the snapshot: ${String(error)}`)
+      })
+      // `snap.revision` is this process's refresh number; the contract number is the file's.
+      return { ...snap, revision: ++snapshotRevision, collectedRevision: collection, source: 'fresh' }
+    } finally {
+      if (held.token) await dropSnapshotLock(host, root, held.token)
+    }
+  }
+  // Another process collects right now: wait for its publish rather than showing last round's file.
+  const published = await awaitPublished(host, root, seen)
+  if (published) {
+    return { rows: published.rows, revision: ++snapshotRevision, collectedRevision: published.revision, collectedAt: published.collectedAt, scan: reusedScan(published), source: 'hit' }
+  }
+  const cached = await readSnapshotFile(host, root)
+  if (cached && cached.cwd === host.cwd()) {
+    return { rows: cached.rows, revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'stale' }
+  }
+  // No file and no lock: the honest answer is an empty, incomplete view, not a silent rescan.
+  return {
+    rows: [],
+    revision: ++snapshotRevision,
+    collectedRevision: 0,
+    collectedAt: now,
+    scan: { ...emptyScan(), complete: false, error: held.state === 'unknown' ? 'snapshot lock unreadable' : 'snapshot lock busy' },
+    source: 'stale',
+  }
+}
+
+/**
+ * The scan a reused file can vouch for. `visible` is the rows' own episodes — the dashboard and
+ * the stall sweep read it, and rebuilding it from `rows` is what keeps a reuse from rescanning.
+ * `reported`/`withheld` ride the file so a panel keeps its ✓ delivered marks.
+ */
+function reusedScan(file: SnapshotFile): Scan {
+  return {
+    ...emptyScan(),
+    complete: file.complete,
+    ...(file.error ? { error: file.error } : {}),
+    visible: file.visible,
+    // Both ride the file whole: rebuilding episodes from `visible` kept only each worker's latest
+    // episode, and rebuilding dispatches returned none (dot, 2026-12-09, cross-process read).
+    episodes: new Map(file.episodes),
+    dispatches: file.dispatches,
+    reported: new Set(file.reported),
+    withheld: new Set(file.withheld),
+  }
+}
+
+function emptyScan(): Scan {
+  return { dispatches: [], visible: [], episodes: new Map(), reported: new Set(), acked: new Map(), quiet: [], unsent: [], incomplete: [], complete: false, withheld: new Set() }
+}
+
+/**
+ * Collect once, for every view. `observeRows` wraps this (it adds health and projects);
+ * `panelRows` is this plus the view's own filter. A caller that already has a `Snapshot`
+ * passes it instead of collecting again.
+ *
+ * `projects` is read here, not left to whichever caller happened to run `observeRows` first:
+ * a band that never observed would otherwise draw the fleet without its project sessions.
+ */
+export async function collectSnapshot(host: Host, gate: Gate, root: string | undefined, known?: Scan): Promise<Snapshot> {
+  const scanned = known ?? await scan(host, { claim: false })
+  await refreshProjects(host, gate, scanned.visible)
+  const rows = await rowsFromScan(host, gate, root, scanned)
+  rows.sort(snapshotOrder)
+  return { rows, revision: ++snapshotRevision, collectedAt: await host.now(), scan: scanned }
+}
+
+/**
+ * The rows a view draws, from the one shared snapshot (#16 slice 1). `known` is a scan the caller
+ * just made; without one this reads the snapshot file, so a second view in the same window pays
+ * nothing. There is no path that rescans the ledger to prove the file is stale.
+ */
 export async function panelRows(host: Host, gate: Gate, root: string | undefined, known?: Scan): Promise<PanelRow[]> {
+  if (!root) return (await collectSnapshot(host, gate, root, known)).rows
+  return (await sharedSnapshot(host, gate, root, known)).rows
+}
+
+async function rowsFromScan(host: Host, gate: Gate, root: string | undefined, scanned: Scan): Promise<PanelRow[]> {
   const now = await host.now()
   const beats = new Map<string, boolean>()
   const v3 = root && v3Of(root)
   // Every teammate of this repo, whoever dispatched it: see `Scan.visible`.
-  const scanned = known ?? await scan(host, { claim: false })
   const { visible: dispatches, reported, withheld } = scanned
   // A teammate whose result was already delivered is still a teammate: while
   // its pane is alive you can tell it more or stop it, so it stays listed as
@@ -2980,10 +3267,11 @@ export async function recoverUnsent(host: Host, dirs: readonly string[]): Promis
 export async function observeRows(host: Host, gate: Gate, root: string): Promise<Scan> {
   const me = host.owner()
   gate.viewHealth = me ? await readActHealth(host, v3Of(root), me, await host.now()) : { kind: 'none' }
-  const scanned = await scan(host, { claim: false })
-  gate.viewError = scanned.error ?? (scanned.complete ? undefined : 'some worker records could not be read (see the log)')
-  await refreshProjects(host, gate, scanned.visible)
-  return scanned
+  // The shared file is this view's only ledger read: a scan here would duplicate the collection
+  // that another entry already published, which is what #16 was sent back for.
+  const snap = await sharedSnapshot(host, gate, root)
+  gate.viewError = snap.scan.complete ? undefined : (snap.scan.error ?? 'some worker records could not be read (see the log)')
+  return snap.scan
 }
 
 /** View stall sweep: `flagStalls` with wakes off. A rows job must not call this (C13). */

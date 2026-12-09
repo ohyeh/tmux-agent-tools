@@ -2166,7 +2166,8 @@ export async function runTui(options: TuiOptions = {}): Promise<number> {
   let live: Scan['visible'] = []
   const applyRows = async (scanned?: Scan): Promise<void> => {
     // The rows are read first: `state` is taken after the await, so a late hc get that landed meanwhile is not overwritten.
-    const rows = await panelRows(host, gate, root, scanned)
+    // `scanned` already came from the shared snapshot; asking the file again is one read, not a scan.
+    const rows = await panelRows(host, gate, root)
     state = applyRowsTick(state, rows)
   }
   const runRows = async (): Promise<boolean> => {

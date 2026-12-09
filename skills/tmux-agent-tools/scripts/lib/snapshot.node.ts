@@ -24,6 +24,8 @@ import {
   type Host,
   type TmuxDispatch,
   zshRun,
+  sharedSnapshot,
+  newGate,
 } from './workers.ts'
 
 export type PanelOptions = {
@@ -142,7 +144,10 @@ export async function panel(opts: PanelOptions = {}): Promise<string> {
   const root = await rootOf(host)
   if (!root) return 'tmux-agent: no workers'
 
-  const s = await scan(host, { claim: false })
+  // One shared snapshot (#16 slice 1): this CLI is a third entry, and its own scan would be a
+  // third read of the same ledger inside the same refresh window.
+  const snap = await sharedSnapshot(host, newGate(), root)
+  const s = snap.scan
   if (!s.complete) {
     return `tmux-agent: ledger incomplete: ${s.error ?? 'unknown'}`
   }
@@ -282,7 +287,7 @@ export async function dashboard(opts: DashboardOptions = {}): Promise<DashboardS
     }
     if (v3Exists) {
       try {
-        const s = await scan(host, { claim: false })
+        const s = (await sharedSnapshot(host, newGate(), root)).scan
         if (!s.complete) {
           ledgerError = { message: s.error ? `ledger scan incomplete: ${s.error}` : `ledger scan incomplete for ${v3}` }
           host.log?.(`tmux-agent: ledger scan incomplete for ${v3}${s.error ? `: ${s.error}` : ''}`)
