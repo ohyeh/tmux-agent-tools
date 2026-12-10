@@ -110,11 +110,10 @@ import {
   type TuiLocator,
 } from './workers.ts'
 import { sessionLiveness, type Liveness } from './ledger.ts'
-import { nodeHost } from './host.node.ts'
+import { nodeFloorError, nodeHost } from './host.node.ts'
 import { coreVersion } from './collector.node.ts'
 import { graphemes, graphemeWidth as widthOf } from './width.ts'
 
-export const NODE_FLOOR = [22, 18, 0]
 
 // `?2004h` turns on bracketed paste: the terminal wraps a paste in ESC[200~ … ESC[201~,
 // so a pasted `q` or `x` is text, not a key (KeyParser). `?2004l` turns it off again.
@@ -129,8 +128,6 @@ export function altEnter(title: string): string {
 }
 /** Lines one wheel notch scrolls. */
 const WHEEL_LINES = 3
-export const ANSI_HIDE_CURSOR = '\x1b[?25l'
-export const ANSI_SHOW_CURSOR = '\x1b[?25h'
 export const ANSI_CLEAR_HOME = '\x1b[2J\x1b[H'
 /** Synchronized output (DEC 2026): the terminal shows the frame whole. Every frame starts with it. */
 export const ANSI_SYNC_START = '\x1b[?2026h'
@@ -1760,17 +1757,6 @@ function linesFromLayout(state: TuiState, width: number, height: number, lay: Tu
   return lines.slice(0, height)
 }
 
-export function renderTuiLines(
-  state: TuiState,
-  width: number,
-  height: number,
-  now: number,
-  gate?: Gate,
-): string[] {
-  if (width < 1 || height < 1) return []
-  return linesFromLayout(state, width, height, tuiLayout(state, width, height, now, gate), now, gate)
-}
-
 /** stdin as the TUI found it. `restoreTerminal` puts it back. */
 export interface TerminalEntry {
   raw: boolean
@@ -2766,10 +2752,9 @@ export async function runTui(options: TuiOptions = {}): Promise<number> {
 }
 
 async function main(): Promise<void> {
-  const have = process.versions.node.split('.').map(Number)
-  const below = NODE_FLOOR.findIndex((n, i) => have[i]! !== n)
-  if (below >= 0 && have[below]! < NODE_FLOOR[below]!) {
-    process.stderr.write(`node ${process.versions.node} is below floor ${NODE_FLOOR.join('.')}\n`)
+  const floorError = nodeFloorError('')
+  if (floorError) {
+    process.stderr.write(`${floorError}\n`)
     process.exit(2)
   }
   // Widths are per grapheme (plan §1c S7). No silent fallback to per-code-point counting.

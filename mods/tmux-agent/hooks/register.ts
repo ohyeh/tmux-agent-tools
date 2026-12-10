@@ -153,6 +153,11 @@ async function wholeRun(argv: readonly string[], ran: Promise<{ exitCode: number
 /** The core's log lines start with `tmux-agent: ` for the node hosts' log files; `$.ui.log` adds the plugin name itself. */
 const engineLine = (text: string) => text.replace(/^tmux-agent: /, '')
 const TOOL = 'mcp__tmux-agent__assign'
+const NOT_BOUND = 'tmux-agent: the mod did not bind'
+const BAD_NAME = 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars'
+const workerNamed = (name: string) => `tmux-agent: no worker "${name}" was dispatched by this mod`
+const answer = (out: { ok: boolean; text: string }, suffix = '') =>
+  out.ok ? { result: out.text + suffix } : { deny: `tmux-agent: ${out.text}` }
 const TELL_TOOL = 'mcp__tmux-agent__tell'
 const STOP_TOOL = 'mcp__tmux-agent__stop'
 const PEEK_TOOL = 'mcp__tmux-agent__peek'
@@ -2010,7 +2015,7 @@ export const register: Register = on => {
 
   on('tool.call', { tool: TOOL }, async ($, e, next) => {
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     const input = e as unknown as AssignInput
     const owner = await idNow(() => $.session.id())
     const gated = await runDispatchGate($, TOOL, { profile: input.profile, name: input.name, dir: input.dir, brief: input.brief }, { id: owner, cwd: sessionCwd })
@@ -2056,11 +2061,11 @@ export const register: Register = on => {
 
   on('tool.call', { tool: TELL_TOOL }, async ($, e) => {
     const input = e as unknown as TellInput
-    if (!NAME_RE.test(input.name ?? '')) return { deny: 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars' }
+    if (!NAME_RE.test(input.name ?? '')) return { deny: BAD_NAME }
     const text = (input.text ?? '').trim()
     if (!text) return { deny: 'tmux-agent: text is empty' }
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     await idNow(() => $.session.id())
     const d = await dispatchNamed(host, input.name)
     if (!d && projectNamed(input.name)) return READONLY_PROJECT
@@ -2087,62 +2092,62 @@ export const register: Register = on => {
     await idNow(() => $.session.id())
     const input = e as unknown as StopInput
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     if (input.all === true) return { result: `${(await stopAll(host, gate, undefined, await host.envHcTerminal())).text}.` }
-    if (!NAME_RE.test(input.name ?? '')) return { deny: 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars, or pass all: true' }
+    if (!NAME_RE.test(input.name ?? '')) return { deny: `${BAD_NAME}, or pass all: true` }
     const d = await dispatchNamed(host, input.name!)
     if (!d && projectNamed(input.name!)) return READONLY_PROJECT
-    if (!d) return { deny: `tmux-agent: no worker "${input.name}" was dispatched by this mod` }
+    if (!d) return { deny: workerNamed(input.name) }
     return { result: `${(await stopWorker(host, gate, d)).text}.` }
   }).catch(($, e, next) => toolFailed(STOP_TOOL, next.error))
 
   on('tool.call', { tool: PEEK_TOOL }, async ($, e) => {
     await idNow(() => $.session.id())
     const input = e as unknown as PeekInput
-    if (!NAME_RE.test(input.name ?? '')) return { deny: 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars' }
+    if (!NAME_RE.test(input.name ?? '')) return { deny: BAD_NAME }
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     const d = await dispatchNamed(host, input.name)
     if (!d) {
-      if (!projectNamed(input.name)) return { deny: `tmux-agent: no worker "${input.name}" was dispatched by this mod` }
+      if (!projectNamed(input.name)) return { deny: workerNamed(input.name) }
       const seen = await peekProject(host, input.name, typeof input.lines === 'number' ? input.lines : PEEK_DEFAULT)
-      return seen.ok ? { result: seen.text } : { deny: `tmux-agent: ${seen.text}` }
+      return answer(seen)
     }
     // The wrapper says `running` for any live pane; a terminal result.json is
     // the honest word for a worker parked at its prompt after finishing.
     const raw = d.resultPath ? (parseJson(await readOrEmpty(host, d.resultPath)) as { status?: unknown } | undefined) : undefined
     const status = typeof raw?.status === 'string' && TERMINAL.has(raw.status) ? raw.status : undefined
     const out = await peekWorker(host, d, typeof input.lines === 'number' ? input.lines : PEEK_DEFAULT, status)
-    return out.ok ? { result: out.text } : { deny: `tmux-agent: ${out.text}` }
+    return answer(out)
   }).catch(($, e, next) => toolFailed(PEEK_TOOL, next.error))
 
   on('tool.call', { tool: AWAIT_TOOL }, async ($, e) => {
     await idNow(() => $.session.id())
     const input = e as unknown as AwaitInput
-    if (!NAME_RE.test(input.name ?? '')) return { deny: 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars' }
+    if (!NAME_RE.test(input.name ?? '')) return { deny: BAD_NAME }
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     const eps = (await scan(host, { claim: false })).episodes.get(input.name) ?? []
     const d = typeof input.seq === 'number' ? eps.find(x => x.seq === input.seq) : eps.at(-1)
     if (!d) {
-      return { deny: eps.length ? `tmux-agent: "${input.name}" has no episode ${input.seq} (episodes: ${eps.map(x => x.seq).join(', ')})` : `tmux-agent: no worker "${input.name}" was dispatched by this mod` }
+      return { deny: eps.length ? `tmux-agent: "${input.name}" has no episode ${input.seq} (episodes: ${eps.map(x => x.seq).join(', ')})` : workerNamed(input.name) }
     }
     const out = await awaitWorker(host, d, typeof input.max_seconds === 'number' ? input.max_seconds : AWAIT_DEFAULT_SECONDS, d === eps.at(-1))
-    return out.ok ? { result: out.text } : { deny: `tmux-agent: ${out.text}` }
+    return answer(out)
   }).catch(($, e, next) => toolFailed(AWAIT_TOOL, next.error))
 
   on('tool.call', { tool: KEYS_TOOL }, async ($, e) => {
     await idNow(() => $.session.id())
     const input = e as unknown as KeysInput
-    if (!NAME_RE.test(input.name ?? '')) return { deny: 'tmux-agent: name must match [A-Za-z0-9_.-], max 64 chars' }
+    if (!NAME_RE.test(input.name ?? '')) return { deny: BAD_NAME }
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     const d = await dispatchNamed(host, input.name)
     if (!d && projectNamed(input.name)) return READONLY_PROJECT
-    if (!d) return { deny: `tmux-agent: no worker "${input.name}" was dispatched by this mod` }
+    if (!d) return { deny: workerNamed(input.name) }
     const keys = Array.isArray(input.keys) ? input.keys.filter((k): k is string => typeof k === 'string') : []
     const out = await pressKeys(host, d, keys)
-    return out.ok ? { result: `${out.text}.` } : { deny: `tmux-agent: ${out.text}` }
+    return answer(out, '.')
   }).catch(($, e, next) => toolFailed(KEYS_TOOL, next.error))
 
   // The panel from the model's side: the same openPanel /workers runs, so it is
@@ -2229,7 +2234,7 @@ export const register: Register = on => {
       }
     }
     const host = world
-    if (!host) return { deny: 'tmux-agent: the mod did not bind' }
+    if (!host) return { deny: NOT_BOUND }
     const brief = stripRuntimeLine(e.prompt)
     const assignInput = { profile, name: workerBase(e.description), dir: e.cwd ?? sessionCwd ?? '', brief }
     const owner = await idNow(() => $.session.id())

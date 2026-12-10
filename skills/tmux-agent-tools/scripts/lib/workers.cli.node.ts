@@ -18,7 +18,7 @@ import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { nodeHost } from './host.node.ts'
+import { nodeFloorError, nodeHost } from './host.node.ts'
 import {
   assignWorker,
   cancelEpisode,
@@ -35,7 +35,6 @@ import {
   type TmuxDispatch,
 } from './workers.ts'
 
-const NODE_FLOOR = [22, 18, 0]
 const USAGE =
   'usage: node workers.cli.node.ts <assign|tell|stop|rows|cancel|unlock> [args] --session <id> --cwd <abs>'
 
@@ -45,9 +44,8 @@ function bad(why: string): never {
 }
 
 function floor(): void {
-  const have = process.versions.node.split('.').map(Number)
-  const below = NODE_FLOOR.findIndex((n, i) => have[i]! !== n)
-  if (below >= 0 && have[below]! < NODE_FLOOR[below]!) bad(`node ${process.versions.node} is below the floor ${NODE_FLOOR.join('.')}`)
+  const floorError = nodeFloorError()
+  if (floorError) bad(floorError)
 }
 
 async function readText(file: string, what: string): Promise<string> {

@@ -10,7 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 NODE="${NODE:-$(command -v node 2>/dev/null || true)}"
-# The same floor as NODE_FLOOR in lib/tui.node.ts. It is checked here first:
+# The same floor as NODE_FLOOR in lib/host.node.ts. It is checked here first:
 # an older node fails on the .ts file with a syntax error that names no version.
 FLOOR_MAJOR=22
 FLOOR_MINOR=18

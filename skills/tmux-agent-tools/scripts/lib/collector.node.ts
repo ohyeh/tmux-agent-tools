@@ -27,10 +27,9 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { nodeHost } from './host.node.ts'
+import { nodeFloorError, nodeHost } from './host.node.ts'
 import { heartbeat, isPaneId, newGate, POLL_MS, processId, reconcileOnce, rootOf, sessionDirOf, v3Of } from './workers.ts'
 
-const NODE_FLOOR = [22, 18, 0]
 const TMUX_MS = 5_000
 
 function tmux(args: string[], input?: string, env: NodeJS.ProcessEnv = process.env): Promise<{ code: number; out: string; err: string }> {
@@ -229,9 +228,8 @@ function usage(why: string): never {
 }
 
 async function main(): Promise<void> {
-  const have = process.versions.node.split('.').map(Number)
-  const below = NODE_FLOOR.findIndex((n, i) => have[i]! !== n) // first differing part decides
-  if (below >= 0 && have[below]! < NODE_FLOOR[below]!) usage(`node ${process.versions.node} is below the floor ${NODE_FLOOR.join('.')}`)
+  const floorError = nodeFloorError()
+  if (floorError) usage(floorError)
   let values: { session?: string; cwd?: string; pane?: string; once?: boolean; socket?: string; nonce?: string; cli?: string }
   try {
     ;({ values } = parseArgs({

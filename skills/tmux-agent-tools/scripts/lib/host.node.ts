@@ -4,6 +4,16 @@ import { execFile } from 'node:child_process'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { wrapperCall, type Host } from './workers.ts'
 
+const NODE_FLOOR = [22, 18, 0]
+
+export function nodeFloorError(article = 'the '): string | undefined {
+  const version = process.versions.node
+  const have = version.split('.').map(Number)
+  const below = NODE_FLOOR.findIndex((n, i) => have[i]! !== n)
+  if (below >= 0 && have[below]! < NODE_FLOOR[below]!) {
+    return `node ${version} is below ${article}floor ${NODE_FLOOR.join('.')}`
+  }
+}
 export type NodeHostOptions = {
   owner?: string
   cwd?: string

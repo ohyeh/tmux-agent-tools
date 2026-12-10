@@ -16,6 +16,7 @@ import {
   beat,
   claim as claimEpisode,
   currentOwner,
+  failText,
   hasMark,
   maintainLock,
   mark,
@@ -29,6 +30,7 @@ import {
   readHolder,
   readWorker,
   recoverEpisodes,
+  tryRun,
   registerOnChannel,
   movedLock,
   releaseLock,
@@ -257,8 +259,10 @@ export const HC_INTERRUPT_MS = 12_000
  * prefix is the profile's to choose (`prefix=`, tenant suffix). The name is the
  * part we own — `<given>-<since36>` — so it is what identifies the session.
  */
+export const sessionOf = (alive: ReadonlySet<string>, d: TmuxDispatch) =>
+  [...alive].find(s => s.endsWith(`-${d.name}`))
 export const hasSession = (alive: ReadonlySet<string>, d: TmuxDispatch) =>
-  [...alive].some(s => s.endsWith(`-${d.name}`))
+  sessionOf(alive, d) !== undefined
 /**
  * macOS `realpath` of `/tmp` and `/var` is `/private/tmp` and `/private/var`.
  * The mod API has no realpath (types and claude-code.d.ts); this is that fold,
@@ -1342,8 +1346,8 @@ export async function releaseDeliveries(host: Host, v3: string, held: readonly {
         const m = parseJson((await readOrAbsent(host, path)) ?? '') as { token?: unknown } | undefined
         // A different token is a newer reservation (another activation): it stays.
         if (m?.token !== h.token) continue
-        const rm = await host.run(['rm', '-f', path], '/', 5_000).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
-        if (rm.exitCode !== 0) host.log(`tmux-agent: could not remove ${path}: ${rm.stderr.trim() || `exit ${rm.exitCode}`}`)
+        const rm = await tryRun(host, ['rm', '-f', path], '/', 5_000)
+        if (rm.exitCode !== 0) host.log(`tmux-agent: could not remove ${path}: ${failText(rm)}`)
       }
     }, releaseLog(host))
   }
@@ -2262,8 +2266,7 @@ export async function flagStalls(
       gate.blocked.set(id, reason)
       gate.stalled.delete(id)
       if (reason === 'hook_trust_prompt') {
-        const capture = await host.run(['agent-tmux', d.profile, 'capture', '--strip-ansi', '--tail', '80', d.name], d.dir, Math.min(STALL_PROBE_MS, Math.max(1, deadline - await host.now())))
-          .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+        const capture = await tryRun(host, ['agent-tmux', d.profile, 'capture', '--strip-ansi', '--tail', '80', d.name], d.dir, Math.min(STALL_PROBE_MS, Math.max(1, deadline - await host.now())))
         const detail = capture.exitCode === 0 ? capture.stdout.split('\n').map(line => line.replace(CTRL_ALL_RE, ' ')).join('\n').trim().slice(0, 3000) : `hook names unavailable: ${capture.stderr.slice(-200)}; peek at the worker`
         gate.blockedDetails.set(id, detail)
         if (wake && gate.trustNoticed.get(id) !== detail) woken.push({ id, d, hook: detail, text:
@@ -2750,14 +2753,23 @@ export function rowsForReader(host: Host, rows: PanelRow[]): PanelRow[] {
  */
 export async function sharedSnapshot(host: Host, gate: Gate, root: string, known?: Scan): Promise<SharedSnapshot> {
   const now = await host.now()
+  const mine = (file: SnapshotFile | undefined): file is SnapshotFile => !!file && file.cwd === host.cwd()
+  const reuse = (file: SnapshotFile, source: 'hit' | 'stale'): SharedSnapshot => ({
+    rows: rowsForReader(host, file.rows),
+    revision: ++snapshotRevision,
+    collectedRevision: file.revision,
+    collectedAt: file.collectedAt,
+    scan: reusedScan(file),
+    source,
+  })
   // What was on disk when this view started: a file equal to it is not this round's collection.
   let seen: SnapshotFile | undefined
   if (!known) {
     const cached = await readSnapshotFile(host, root)
     seen = cached
     // A file for another cwd holds another project's rows: sameProject filtered them out, so reuse is wrong.
-    if (cached && cached.cwd === host.cwd() && now - cached.collectedAt <= SNAPSHOT_TTL_MS) {
-      return { rows: rowsForReader(host, cached.rows), revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'hit' }
+    if (mine(cached) && now - cached.collectedAt <= SNAPSHOT_TTL_MS) {
+      return reuse(cached, 'hit')
     }
   }
   const held = known ? { state: 'won' as const } : await takeSnapshotLock(host, root)
@@ -2765,8 +2777,8 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
     try {
       // Another process may have published while this one waited for the lock: read again before paying.
       const again = known ? undefined : await readSnapshotFile(host, root)
-      if (again && again.cwd === host.cwd() && now - again.collectedAt <= SNAPSHOT_TTL_MS) {
-        return { rows: rowsForReader(host, again.rows), revision: ++snapshotRevision, collectedRevision: again.revision, collectedAt: again.collectedAt, scan: reusedScan(again), source: 'hit' }
+      if (mine(again) && now - again.collectedAt <= SNAPSHOT_TTL_MS) {
+        return reuse(again, 'hit')
       }
       const snap = await collectSnapshot(host, gate, root, known)
       const prior = known ? await readSnapshotFile(host, root) : again
@@ -2802,7 +2814,7 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
     // The cached rows stay (a view is better with old rows than none), but the scan says why they
     // are not this round's: `complete: false` plus the reason, whether or not a file was reused.
     const cached = await readSnapshotFile(host, root)
-    const file = cached && cached.cwd === host.cwd() ? cached : undefined
+    const file = mine(cached) ? cached : undefined
     return {
       rows: rowsForReader(host, file?.rows ?? []),
       revision: ++snapshotRevision,
@@ -2815,11 +2827,11 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
   // Another process collects right now: wait for its publish rather than showing last round's file.
   const published = await awaitPublished(host, root, seen)
   if (published) {
-    return { rows: rowsForReader(host, published.rows), revision: ++snapshotRevision, collectedRevision: published.revision, collectedAt: published.collectedAt, scan: reusedScan(published), source: 'hit' }
+    return reuse(published, 'hit')
   }
   const cached = await readSnapshotFile(host, root)
-  if (cached && cached.cwd === host.cwd()) {
-    return { rows: rowsForReader(host, cached.rows), revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'stale' }
+  if (mine(cached)) {
+    return reuse(cached, 'stale')
   }
   // No file and no lock: the honest answer is an empty, incomplete view, not a silent rescan.
   return {
@@ -3829,13 +3841,12 @@ export async function writeTuiAudit(
     caller: 'workers-tui',
     ok: fields.ok,
   })
-  const run = await host
-    .run(
-      ['zsh', '-f', '-c', `set -- claude; TMUX_AGENT_TOOLS_SOURCE_ONLY=1 . ${shq(bin)} && audit_log_append ${shq(payload)}`],
-      '/',
-      5_000,
-    )
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = await tryRun(
+    host,
+    ['zsh', '-f', '-c', `set -- claude; TMUX_AGENT_TOOLS_SOURCE_ONLY=1 . ${shq(bin)} && audit_log_append ${shq(payload)}`],
+    '/',
+    5_000,
+  )
   if (run.exitCode !== 0) host.log(`tmux-agent: tui audit ${event} for ${fields.name} failed: ${(run.stderr || run.stdout).trim().slice(0, 200)}`)
 }
 
@@ -3888,9 +3899,7 @@ export async function stopWorker(host: Host, gate: Gate, d: TmuxDispatch, expect
     }
     const argv = ['agent-tmux', d.profile, 'stop', d.name]
     if (audit) argv.push('--tui-audit', JSON.stringify({ session: audit.session, holder: audit.holder }))
-    const run = await host.run(argv, d.dir, 8_000).catch(
-      (error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }),
-    )
+    const run = await tryRun(host, argv, d.dir, 8_000)
     const missed: number[] = []
     for (const seq of open) {
       if ((await ackDir(host, `${w}/episodes/${seq}`, 'cancel')) === 'unknown') missed.push(seq)
@@ -3924,9 +3933,7 @@ export async function stopWorker(host: Host, gate: Gate, d: TmuxDispatch, expect
 export async function peekWorker(host: Host, d: TmuxDispatch, lines: number, resultStatus?: string): Promise<Outcome> {
   const n = Math.max(1, Math.min(PEEK_MAX, Math.floor(lines) || PEEK_DEFAULT))
   const [pane, status] = await Promise.all([
-    host
-      .run(['agent-tmux', d.profile, 'capture', '--strip-ansi', '--tail', String(n), d.name], d.dir, MIRROR_PROBE_MS)
-      .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) })),
+    tryRun(host, ['agent-tmux', d.profile, 'capture', '--strip-ansi', '--tail', String(n), d.name], d.dir, MIRROR_PROBE_MS),
     host.run(['agent-tmux', d.profile, 'status', '--json', d.name], d.dir, STALL_PROBE_MS).catch(() => undefined),
   ])
   if (pane.exitCode !== 0) {
@@ -3969,13 +3976,12 @@ export async function awaitWorker(host: Host, d: TmuxDispatch, seconds: number, 
   let left = Math.max(0, Math.min(AWAIT_MAX_SECONDS, Math.floor(seconds)))
   let terminal = false
   for (;;) {
-    const run = await host
-      .run(
-        ['agent-tmux', d.profile, 'result', 'wait-required', d.name, '--fields', 'status,summary', '--wait', String(left), '--json', '--result-path', path],
-        d.dir,
-        (left + 15) * 1000,
-      )
-      .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+    const run = await tryRun(
+      host,
+      ['agent-tmux', d.profile, 'result', 'wait-required', d.name, '--fields', 'status,summary', '--wait', String(left), '--json', '--result-path', path],
+      d.dir,
+      (left + 15) * 1000,
+    )
     // 0 terminal, 1 timeout, 3 terminal with a field missing; anything else is a failed read.
     if (![0, 1, 3].includes(run.exitCode)) {
       return { ok: false, text: `wait-required for "${d.name}" exited ${run.exitCode}: ${(run.stderr || run.stdout).trim().slice(-300)}` }
@@ -4031,9 +4037,7 @@ export async function peekProject(host: Host, name: string, lines: number): Prom
   const n = Math.max(1, Math.min(PEEK_MAX, Math.floor(lines) || PEEK_DEFAULT))
   const cwd = host.cwd()
   if (!cwd) return { ok: false, text: `no cwd; cannot capture "${name}"` }
-  const pane = await host
-    .run(['tmux', 'capture-pane', '-p', '-J', '-S', `-${n}`, '-t', exactSessionTarget(name)], cwd, MIRROR_PROBE_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const pane = await tryRun(host, ['tmux', 'capture-pane', '-p', '-J', '-S', `-${n}`, '-t', exactSessionTarget(name)], cwd, MIRROR_PROBE_MS)
   if (pane.exitCode !== 0) {
     return { ok: false, text: `capture for "${name}" exited ${pane.exitCode}: ${(pane.stderr || pane.stdout).trim().slice(-300)}` }
   }
@@ -4052,14 +4056,12 @@ export async function pressKeys(host: Host, d: TmuxDispatch, keys: readonly stri
     return { ok: false, text: `keys must be 1+ of ${[...KEYS_ALLOWED].join(' ')}${bad.length ? `; refused: ${bad.join(' ')}` : ''}` }
   }
   const alive = await liveSessions(host, d.dir)
-  const session = [...alive].find(sname => sname.endsWith(`-${d.name}`))
+  const session = sessionOf(alive, d)
   if (!session) return { ok: false, text: `no tmux session for "${d.name}" — it is not running` }
   const status = await workerDialog(host, d)
   if (!status) return { ok: false, text: 'status unavailable; no keys pressed' }
   if (status.blocked_reason === 'hook_trust_prompt') return { ok: false, text: `the owner must type /workers trust ${d.name}; agent tools cannot trust changed hooks` }
-  const run = await host
-    .run(['tmux', 'send-keys', '-t', exactSessionTarget(session), ...keys], d.dir, LIVE_PROBE_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = await tryRun(host, ['tmux', 'send-keys', '-t', exactSessionTarget(session), ...keys], d.dir, LIVE_PROBE_MS)
   if (run.exitCode !== 0) return { ok: false, text: `send-keys exited ${run.exitCode}: ${(run.stderr || run.stdout).trim().slice(-300)}` }
   return { ok: true, text: `pressed ${keys.join(' ')} in ${session}; peek to see what it did` }
 }
@@ -4088,7 +4090,7 @@ export async function trustWorkerHooks(host: Host, d: TmuxDispatch, reviewed: st
   if (!lock.ok) return { ok: false, text: busyText(d.name, lock.busy) }
   return underLock<Outcome>(host, `${w}/.action`, lock.token, async () => {
     const alive = await liveSessions(host, d.dir)
-    const session = [...alive].find(n => n.endsWith(`-${d.name}`))
+    const session = sessionOf(alive, d)
     if (!session) return { ok: false, text: `no tmux session for "${d.name}"` }
     const status = await workerDialog(host, d)
     if (status?.blocked_reason !== 'hook_trust_prompt') return { ok: false, text: 'not at a hook_trust_prompt; no key pressed' }
@@ -4111,18 +4113,15 @@ export async function trustWorkerHooks(host: Host, d: TmuxDispatch, reviewed: st
  */
 export async function fitWorker(host: Host, d: TmuxDispatch, cols: number, rows: number): Promise<Outcome> {
   const alive = await liveSessions(host, d.dir)
-  const session = [...alive].find(sname => sname.endsWith(`-${d.name}`))
+  const session = sessionOf(alive, d)
   if (!session) return { ok: false, text: `no tmux session for "${d.name}" — it is not running` }
   const target = exactSessionTarget(session)
-  const fail = (error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) })
-  const probe = await host
-    .run(['tmux', 'display-message', '-p', '-t', target, '#{window_width} #{window_height} #{session_attached}'], d.dir, LIVE_PROBE_MS)
-    .catch(fail)
+  const probe = await tryRun(host, ['tmux', 'display-message', '-p', '-t', target, '#{window_width} #{window_height} #{session_attached}'], d.dir, LIVE_PROBE_MS)
   if (probe.exitCode !== 0) return { ok: false, text: `display-message exited ${probe.exitCode}: ${(probe.stderr || probe.stdout).trim().slice(-300)}` }
   const [w, h, attached] = probe.stdout.trim().split(' ').map(Number)
   if (attached) return { ok: true, text: `${session} has an attached client; left at ${w}x${h}` }
   if (w === cols && h === rows) return { ok: true, text: `${session} is ${cols}x${rows}` }
-  const run = await host.run(['tmux', 'resize-window', '-t', target, '-x', String(cols), '-y', String(rows)], d.dir, LIVE_PROBE_MS).catch(fail)
+  const run = await tryRun(host, ['tmux', 'resize-window', '-t', target, '-x', String(cols), '-y', String(rows)], d.dir, LIVE_PROBE_MS)
   if (run.exitCode !== 0) return { ok: false, text: `resize-window exited ${run.exitCode}: ${(run.stderr || run.stdout).trim().slice(-300)}` }
   return { ok: true, text: `${session} resized to ${cols}x${rows}` }
 }
@@ -4139,18 +4138,14 @@ const INTERRUPT_HINT_RE = /\b(esc|ctrl\s*\+\s*c)\s+to\s+(?:interrupt|stop|cancel
  */
 export async function interruptWorker(host: Host, d: TmuxDispatch): Promise<Outcome> {
   const alive = await liveSessions(host, d.dir)
-  const session = [...alive].find(sname => sname.endsWith(`-${d.name}`))
+  const session = sessionOf(alive, d)
   if (!session) return { ok: false, text: `no tmux session for "${d.name}" — it is not running` }
-  const pane = await host
-    .run(['tmux', 'capture-pane', '-p', '-J', '-t', exactSessionTarget(session)], d.dir, MIRROR_PROBE_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const pane = await tryRun(host, ['tmux', 'capture-pane', '-p', '-J', '-t', exactSessionTarget(session)], d.dir, MIRROR_PROBE_MS)
   if (pane.exitCode !== 0) return { ok: false, text: `capture for "${d.name}" exited ${pane.exitCode}: ${(pane.stderr || pane.stdout).trim().slice(-300)}` }
   const hint = interruptHint(pane.stdout)
   if (!hint) return { ok: false, text: `"${d.name}" shows no "esc/ctrl+c to interrupt" hint — it is not mid-turn; nothing sent` }
   const { key } = hint
-  const run = await host
-    .run(['tmux', 'send-keys', '-t', exactSessionTarget(session), key], d.dir, LIVE_PROBE_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = await tryRun(host, ['tmux', 'send-keys', '-t', exactSessionTarget(session), key], d.dir, LIVE_PROBE_MS)
   if (run.exitCode !== 0) return { ok: false, text: `send-keys exited ${run.exitCode}: ${(run.stderr || run.stdout).trim().slice(-300)}` }
   return { ok: true, text: `interrupted ${d.name} with ${key} (its screen said "${hint.said}"); the next message steers it` }
 }
@@ -4172,13 +4167,12 @@ export const TELL_INTERRUPT_WAIT_MS = 10_000
  * composer-state's line 1), `undefined` = a probe failed: not evidence either way.
  */
 async function turnOf(host: Host, d: TmuxDispatch): Promise<{ key?: 'Escape' | 'C-c'; state?: string; armed?: boolean; session: string } | undefined> {
-  const session = [...(await liveSessions(host, d.dir))].find(sname => sname.endsWith(`-${d.name}`))
+  const session = sessionOf(await liveSessions(host, d.dir), d)
   if (!session) return undefined
-  const fail = (error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) })
-  const pane = await host.run(['tmux', 'capture-pane', '-p', '-J', '-t', exactSessionTarget(session)], d.dir, MIRROR_PROBE_MS).catch(fail)
+  const pane = await tryRun(host, ['tmux', 'capture-pane', '-p', '-J', '-t', exactSessionTarget(session)], d.dir, MIRROR_PROBE_MS)
   const hint = pane.exitCode === 0 ? interruptHint(pane.stdout) : undefined
   if (hint) return { key: hint.key, session }
-  const cs = await host.run(['agent-tmux', d.profile, 'composer-state', d.name], d.dir, STALL_PROBE_MS).catch(fail)
+  const cs = await tryRun(host, ['agent-tmux', d.profile, 'composer-state', d.name], d.dir, STALL_PROBE_MS)
   if (cs.exitCode !== 0) return undefined
   const [state, key] = cs.stdout.split('\n')
   if (state === 'busy') return key === 'Escape' || key === 'C-c' ? { key, session } : undefined
@@ -4204,9 +4198,7 @@ async function interruptBeforeTell(host: Host, d: TmuxDispatch, w: string): Prom
   const first = await turnOf(host, d)
   if (!first) host.log(`tmux-agent: tell ${d.name}: busy probe failed; sending without an interrupt`)
   if (!first?.key || !first.session) return undefined
-  const sent = await host
-    .run(['tmux', 'send-keys', '-t', exactSessionTarget(first.session), first.key], d.dir, LIVE_PROBE_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const sent = await tryRun(host, ['tmux', 'send-keys', '-t', exactSessionTarget(first.session), first.key], d.dir, LIVE_PROBE_MS)
   if (sent.exitCode !== 0) {
     return { ok: false, text: `"${d.name}" is mid-turn and send-keys ${first.key} exited ${sent.exitCode}: ${(sent.stderr || sent.stdout).trim().slice(-300)}; nothing was sent` }
   }
@@ -4476,7 +4468,7 @@ async function withTuiLock<T>(
       await host.run(['rm', '-f', `${lock}/holder`], '/', 5_000).catch(() => undefined)
       try {
         const rm = await host.run(['rmdir', lock], '/', 5_000)
-        if (rm.exitCode !== 0) leftover = rm.stderr.trim() || `exit ${rm.exitCode}`
+        if (rm.exitCode !== 0) leftover = failText(rm)
       } catch (error) {
         leftover = `${errorClass(error)} ${String(error)}`
       }
@@ -5152,7 +5144,7 @@ export async function clearIncomplete(host: Host, name: string): Promise<Outcome
   // published before the move is never removed. A writer that publishes after the clear
   // re-creates the dir (host.write makes parents) with a whole worker.json: that is a
   // complete worker again, never a half-cleared one (Sol R5-1, accepted).
-  const run = (argv: string[]) => host.run(argv, '/', 5_000).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = (argv: string[]) => tryRun(host, argv, '/', 5_000)
   // Own the aside container first (Sol R7-1): a random name alone can collide with another
   // clear's, and `mv` into an existing dir nests; then rm -rf would remove a record kept there.
   const box = `${v3Of(root)}/.clearing.${name}.${randomBase36(6)}`
@@ -5162,8 +5154,8 @@ export async function clearIncomplete(host: Host, name: string): Promise<Outcome
   const mv = await run(['mv', w, aside])
   if (mv.exitCode !== 0) {
     const rd = await run(['rmdir', box])
-    if (rd.exitCode !== 0) host.log(`tmux-agent: could not remove the empty ${box}: ${rd.stderr.trim() || `exit ${rd.exitCode}`}`)
-    return { ok: false, text: `could not move ${w} aside: ${mv.stderr.trim() || `exit ${mv.exitCode}`}; nothing is cleared` }
+    if (rd.exitCode !== 0) host.log(`tmux-agent: could not remove the empty ${box}: ${failText(rd)}`)
+    return { ok: false, text: `could not move ${w} aside: ${failText(mv)}; nothing is cleared` }
   }
   const moved = await host.list(aside).catch((error: unknown) => {
     host.log(`tmux-agent: could not list ${aside}: ${String(error)}`)
@@ -5179,7 +5171,7 @@ export async function clearIncomplete(host: Host, name: string): Promise<Outcome
     return { ok: false, text }
   }
   const rm = await run(['rm', '-rf', box])
-  if (rm.exitCode !== 0) return { ok: false, text: `could not remove ${box}: ${rm.stderr.trim() || `exit ${rm.exitCode}`}` }
+  if (rm.exitCode !== 0) return { ok: false, text: `could not remove ${box}: ${failText(rm)}` }
   return { ok: true, text: `cleared the unfinished reservation "${name}"` }
 }
 
@@ -5198,7 +5190,7 @@ export async function deleteWorker(host: Host, name: string): Promise<Outcome> {
   if (!(await host.exists(w))) return { ok: false, text: `"${name}" is already gone` }
   const lock = await takeLock(host, w)
   if (!lock.ok) return { ok: false, text: busyText(name, lock.busy) }
-  const run = (argv: string[]) => host.run(argv, '/', 5_000).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = (argv: string[]) => tryRun(host, argv, '/', 5_000)
   const dest = `${v3}/.removed/${name}-${await host.now()}`
   // `/`: a removed checkout as cwd would fail the probe and read as unknown forever.
   const g = newGate()
@@ -5222,7 +5214,7 @@ export async function deleteWorker(host: Host, name: string): Promise<Outcome> {
   const note = released.ok ? '' : `; ${releasedText(held, released)}`
   if (!mv) return { ok: false, text: `${refused}${note}` }
   if (mv.exitCode === 75) return { ok: false, text: `"${name}": a launch is in flight (launch.lock is held); wait for it, then retry; nothing is deleted${note}` }
-  if (mv.exitCode !== 0) return { ok: false, text: `could not move ${w}: ${mv.stderr.trim() || `exit ${mv.exitCode}`}; nothing is deleted${note}` }
+  if (mv.exitCode !== 0) return { ok: false, text: `could not move ${w}: ${failText(mv)}; nothing is deleted${note}` }
   return { ok: true, text: `moved to ${dest}${note}` }
 }
 
@@ -5489,7 +5481,7 @@ export async function reserve(
   cwd: string,
   draw: () => string = () => randomBase36(5),
 ): Promise<{ name: string; w: string } | { deny: string }> {
-  const mk = await host.run(['mkdir', '-p', v3], '/', 5_000).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const mk = await tryRun(host, ['mkdir', '-p', v3], '/', 5_000)
   if (mk.exitCode !== 0) return { deny: `could not create ${v3}: ${mk.stderr.trim()}` }
   for (let i = 0; i < 2; i++) {
     const name = `${base.slice(0, 58)}.${draw()}`
@@ -5646,13 +5638,11 @@ export async function resumeWorker(host: Host, text: string): Promise<Outcome> {
   const { name, w } = res
   // `--exact` keeps the drawn name as the tmux name. No episode: resume sends no
   // prompt, and the first tell is seq 1 (r5 F5-2).
-  const run = await host
-    .run(['agent-tmux', hit.profile, 'resume', '--exact', name, dir, input.id], dir, RESUME_MS)
-    .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  const run = await tryRun(host, ['agent-tmux', hit.profile, 'resume', '--exact', name, dir, input.id], dir, RESUME_MS)
   if (run.exitCode !== 0) {
     // The reservation is this call's own, just made, with no pane: drop it.
-    const rm = await host.run(['rm', '-rf', w], '/', 5_000).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
-    if (rm.exitCode !== 0) host.log(`tmux-agent: could not drop the reservation ${w}: ${rm.stderr.trim() || `exit ${rm.exitCode}`}`)
+    const rm = await tryRun(host, ['rm', '-rf', w], '/', 5_000)
+    if (rm.exitCode !== 0) host.log(`tmux-agent: could not drop the reservation ${w}: ${failText(rm)}`)
     return { ok: false, text: `agent-tmux ${hit.profile} resume exited ${run.exitCode}: ${(run.stderr || run.stdout).trim().slice(-400)}` }
   }
   const where = hit.cwd ? dir : `${dir} (this session's cwd: the store did not name one)`

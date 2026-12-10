@@ -72,11 +72,10 @@ import { mkdir, open, readFile, rename, stat } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { paneAlive, readCollectorRecord, serverSocket, type CollectorRecord } from './collector.node.ts'
-import { nodeHost } from './host.node.ts'
+import { nodeFloorError, nodeHost } from './host.node.ts'
 import { acquireLock, maintainLock, probeHolder, switchChannel, underLock, unlinkHeld, type Holder } from './ledger.ts'
-import { holderProvablyAlive, isPaneId, maintainedOutcome, processId, randomBase36, rootOf, sessionDirOf, v3Of, type Host } from './workers.ts'
+import { holderProvablyAlive, isPaneId, maintainedOutcome, processId, randomBase36, rootOf, sessionDirOf, shq, v3Of, type Host } from './workers.ts'
 
-const NODE_FLOOR = [22, 18, 0]
 /** How long a launcher waits for a lock whose holder provably runs (the holder's check-and-spawn). */
 const LOCK_WAIT_MS = 20_000
 const READY_MS = 15_000
@@ -103,7 +102,6 @@ function die(why: string): never {
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 export const unlockCommand = (session: string) => `workers-tui --unlock-launcher ${shq(session)} --yes`
 export const migrateCommand = (session: string) => `workers-tui --migrate-launcher ${shq(session)} --yes`
 export const handoverCommand = (session: string, to: string) => `workers-tui --handover-channel ${shq(session)} ${to} --yes`
@@ -550,9 +548,8 @@ async function splitTui(hostPane: string, cwd: string, command: string[], sessio
 }
 
 async function main(): Promise<void> {
-  const have = process.versions.node.split('.').map(Number)
-  const below = NODE_FLOOR.findIndex((n, i) => have[i]! !== n)
-  if (below >= 0 && have[below]! < NODE_FLOOR[below]!) usage(`node ${process.versions.node} is below the floor ${NODE_FLOOR.join('.')}`)
+  const floorError = nodeFloorError()
+  if (floorError) usage(floorError)
   let values: { session?: string; cwd?: string; pane?: string; socket?: string; 'unlock-launcher'?: string; 'migrate-launcher'?: string; 'handover-channel'?: string; yes?: boolean }
   let positionals: string[]
   try {

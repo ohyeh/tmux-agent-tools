@@ -12,7 +12,15 @@ export type Contest = 'won' | 'lost' | 'unknown'
 
 // Every op names absolute paths; `/` is a cwd that always exists (a missing parent must not fail the spawn).
 async function op(host: Host, argv: readonly string[]) {
-  return host.run(argv, '/', OP_MS).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+  return tryRun(host, argv, '/', OP_MS)
+}
+
+export function tryRun(host: Host, argv: readonly string[], cwd: string, ms: number) {
+  return host.run(argv, cwd, ms).catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
+}
+
+export function failText(result: { stderr: string; exitCode: number }): string {
+  return result.stderr.trim() || `exit ${result.exitCode}`
 }
 const exists = (stderr: string) => /File exists/i.test(stderr)
 

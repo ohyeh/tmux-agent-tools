@@ -191,7 +191,6 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
 type LaunchMeta = { launch_id?: unknown; cli?: unknown; exec_mode?: unknown; notify_node?: unknown; remote_target?: unknown }
 const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0
 
-export type RelayState = ReturnType<typeof stateFns>
 /** File access below the state root. A worker directory must be a real directory, never a symlink. */
 function stateFns(stateDir: string) {
   const workerDir = async (name: string): Promise<string | undefined> => {
