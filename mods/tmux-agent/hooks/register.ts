@@ -19,6 +19,7 @@ import {
   PEEK_MAX,
   BASH_GATE_RE,
   HELP_RE,
+  PANEL_KEY,
   FOLD_KEY,
   POLL_MS,
   ORPHAN_MS,
@@ -856,8 +857,23 @@ export const register: Register = on => {
     // condition measured in quarter-hours.
     await reconcileOnce(host, gate, false)
 
-    // Leave the panel closed until /workers opens it. Collection and heartbeat run above.
+    // The panel is there from the session start (and again after a reload), folded until the person opens it,
+    // unless they hid it in this session: through the same code /workers runs.
+    const hidden = await host.storeGet(PANEL_KEY).catch((error: unknown) => {
+      host.log(`tmux-agent: panel state unreadable: ${String(error)}`)
+      return undefined
+    })
     panel.folded = (await host.storeGet(FOLD_KEY).catch(() => undefined)) !== 'open'
+    if (!(Array.isArray(hidden) && hidden.includes(sessionId))) {
+      $.clock.after(0, async () => {
+        if (panel.open) return
+        const failed = await openPanel(
+          () => void $.ui.invalidate('ui.render'),
+          (ms, fn) => $.clock.every(ms, fn),
+        ).catch((err: unknown) => String(err))
+        if (failed) host.log(`tmux-agent: reopening the panel failed: ${failed}`)
+      })
+    }
 
     return next(e)
   })
