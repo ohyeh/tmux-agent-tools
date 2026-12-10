@@ -2720,6 +2720,22 @@ async function awaitPublished(host: Host, root: string, prior: SnapshotFile | un
 }
 
 /**
+ * Rows reused from the snapshot file carry the collector's view of who holds them (`holderOf` ran
+ * as the collector). Re-tag them for this reader, or a viewer session sees the collector's workers
+ * as its own and hides its own (measured 2026-12-11, #16). Liveness the collector saw (`unknown`)
+ * is kept; the collector itself was alive, so its own rows read as live.
+ */
+export function rowsForReader(host: Host, rows: PanelRow[]): PanelRow[] {
+  const me = host.owner()
+  return rows.map(r => {
+    const { holder: _h, ...rest } = r
+    const owner = r.d.owner
+    if (!me || !owner || owner === me) return rest
+    return { ...rest, holder: r.holder === 'unknown' ? 'unknown' : owner.slice(0, 8) }
+  })
+}
+
+/**
  * One snapshot, shared across processes (owner + dot, 2026-12-09). Order of preference:
  * a file younger than `SNAPSHOT_TTL_MS` for this cwd; else collect under the lock and publish;
  * else wait out the holder and read what it published. A view never rescans to prove freshness,
@@ -2734,7 +2750,7 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
     seen = cached
     // A file for another cwd holds another project's rows: sameProject filtered them out, so reuse is wrong.
     if (cached && cached.cwd === host.cwd() && now - cached.collectedAt <= SNAPSHOT_TTL_MS) {
-      return { rows: cached.rows, revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'hit' }
+      return { rows: rowsForReader(host, cached.rows), revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'hit' }
     }
   }
   const held = known ? { state: 'won' as const } : await takeSnapshotLock(host, root)
@@ -2743,7 +2759,7 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
       // Another process may have published while this one waited for the lock: read again before paying.
       const again = known ? undefined : await readSnapshotFile(host, root)
       if (again && again.cwd === host.cwd() && now - again.collectedAt <= SNAPSHOT_TTL_MS) {
-        return { rows: again.rows, revision: ++snapshotRevision, collectedRevision: again.revision, collectedAt: again.collectedAt, scan: reusedScan(again), source: 'hit' }
+        return { rows: rowsForReader(host, again.rows), revision: ++snapshotRevision, collectedRevision: again.revision, collectedAt: again.collectedAt, scan: reusedScan(again), source: 'hit' }
       }
       const snap = await collectSnapshot(host, gate, root, known)
       const prior = known ? await readSnapshotFile(host, root) : again
@@ -2781,7 +2797,7 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
     const cached = await readSnapshotFile(host, root)
     const file = cached && cached.cwd === host.cwd() ? cached : undefined
     return {
-      rows: file?.rows ?? [],
+      rows: rowsForReader(host, file?.rows ?? []),
       revision: ++snapshotRevision,
       collectedRevision: file?.revision ?? 0,
       collectedAt: file?.collectedAt ?? now,
@@ -2792,11 +2808,11 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
   // Another process collects right now: wait for its publish rather than showing last round's file.
   const published = await awaitPublished(host, root, seen)
   if (published) {
-    return { rows: published.rows, revision: ++snapshotRevision, collectedRevision: published.revision, collectedAt: published.collectedAt, scan: reusedScan(published), source: 'hit' }
+    return { rows: rowsForReader(host, published.rows), revision: ++snapshotRevision, collectedRevision: published.revision, collectedAt: published.collectedAt, scan: reusedScan(published), source: 'hit' }
   }
   const cached = await readSnapshotFile(host, root)
   if (cached && cached.cwd === host.cwd()) {
-    return { rows: cached.rows, revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'stale' }
+    return { rows: rowsForReader(host, cached.rows), revision: ++snapshotRevision, collectedRevision: cached.revision, collectedAt: cached.collectedAt, scan: reusedScan(cached), source: 'stale' }
   }
   // No file and no lock: the honest answer is an empty, incomplete view, not a silent rescan.
   return {
