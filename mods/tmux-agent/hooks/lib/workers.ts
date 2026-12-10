@@ -2517,8 +2517,8 @@ export type Snapshot = {
 
 /** What a view reads: the snapshot plus whether it is the one every entry sees (owner + dot, 2026-12-09). */
 export type SharedSnapshot = Snapshot & {
-  /** `fresh`: collected now. `hit`: another entry collected it, this read reused it. `stale`: too old to vouch for, and this process could not refresh it. */
-  source: 'fresh' | 'hit' | 'stale'
+  /** `revision` is the collection number when `source` is `fresh` (unique across writer processes) and a per-process counter otherwise. `fresh`: collected now. `hit`: another entry collected it, this read reused it. `stale`: too old to vouch for, and this process could not refresh it. `blocked`: a recovery left its maintenance guard behind, so this view deliberately did not collect; the reason is in `scan.error`. */
+  source: 'fresh' | 'hit' | 'stale' | 'blocked'
   /**
    * The revision of the collection this read actually shows; equals `revision` when `source` is
    * `fresh`. Dot, 2026-12-09: two entries refreshing back to back must not both report the cached
@@ -2534,7 +2534,10 @@ export type SharedSnapshot = Snapshot & {
  */
 export const SNAPSHOT_TTL_MS = 2_000
 
-/** Per-process revision, so a view can tell one refresh from the next without the file. */
+/**
+ * Per-process refresh counter, so a view can tell one reuse from the next without the file. It
+ * numbers reuses (`hit`, `stale`, `blocked`) only; a `fresh` view reports the collection number.
+ */
 let snapshotRevision = 0
 
 /**
@@ -2595,31 +2598,80 @@ export const snapshotPathOf = (root: string) => `${v3Of(root)}/.snapshot.json`
  * ledger's rule is that only a provably dead holder is ever replaced (`holderProvablyAlive`).
  */
 const snapshotLockPath = (root: string) => `${v3Of(root)}/.snapshot.lock`
-/** One recovery attempt: two collectors that both see a dead holder must not both remove it. */
-let recovering = false
 
-async function takeSnapshotLock(host: Host, root: string): Promise<{ state: 'won' | 'lost' | 'unknown' | 'recovered'; token?: string }> {
+/**
+ * mtime of the link itself. The lock is a symlink whose text is the holder record, so its target
+ * never exists and `host.stat` (which follows links) always failed: a dead holder was never
+ * recovered (measured 2026-12-11: every view `stale` for 20 s after `kill -9` of the collector).
+ * GNU `stat -c` and BSD `stat -f` both read the link, not its target. Seconds, rounded down.
+ */
+async function linkMtimeMs(host: Host, path: string): Promise<number | undefined> {
+  const r = await host.run(['/bin/sh', '-c', 'stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"', 'stat', path], '/', 5_000).catch(() => undefined)
+  const sec = r && r.exitCode === 0 ? Number(r.stdout.trim()) : NaN
+  return Number.isFinite(sec) ? sec * 1000 : undefined
+}
+
+async function takeSnapshotLock(host: Host, root: string): Promise<{ state: 'won' | 'lost' | 'unknown' | 'recovered' | 'blocked'; token?: string; reason?: string }> {
   const path = snapshotLockPath(root)
   const me = await processId(host)
   const holder: Holder = { token: randomBase36(12), session: host.owner() ?? '', activation: 'snapshot', ...me }
-  const r = await acquireLock(host, path, holder)
-  if (r.ok) return { state: 'won', token: r.token }
-  if (r.busy === 'unknown' || r.busy === 'unreadable' || recovering) return { state: r.busy === 'unknown' ? 'unknown' : 'lost' }
-  if ((await holderProvablyAlive(host, r.busy)) !== false) return { state: 'lost' }
-  // The dead holder is older than any collection this lock can be guarding: 2 s TTL plus its write.
-  const born = await host.stat(path).then(st => st.mtimeMs).catch(() => undefined)
-  const age = born === undefined ? undefined : (await host.now()) - born
-  if (age === undefined || age < SNAPSHOT_TTL_MS) return { state: 'lost' }
-  recovering = true
-  try {
-    const rm = await host.run(['rm', path], '/', 5_000)
-    if (rm.exitCode !== 0) return { state: 'lost' }
-    host.log(`tmux-agent: snapshot lock recovered from dead holder pid ${r.busy.pid}`)
+  // Taking the lock, recovering a dead one, and taking it again all run INSIDE ONE maintenance
+  // section. A successful `acquireLock` outside the section is the hole dot read back on
+  // dfce05d6 (2026-12-10): a recovery whose `rm` failed leaves the guard behind, and a collector
+  // that took the main lock in that window can never release it. The section also makes the
+  // dead-holder judgement and the removal one step, so a second recoverer waits instead of
+  // deleting the fresh lock. `lost` from inside means "someone else holds it"; the caller waits.
+  //
+  // Cleanup inside the section uses `unlinkHeld`, never `releaseLock`: release takes this same
+  // section, so calling it here would deadlock (measured: two recoverers, every view `stale`).
+  const section = await maintainLock(host, path, { ...me, token: randomBase36(12), session: host.owner() ?? '', activation: 'recover' }, async () => {
+    const r = await acquireLock(host, path, holder)
+    if (r.ok) return { state: 'won' as const, token: r.token }
+    if (r.busy === 'unknown' || r.busy === 'unreadable') return { state: r.busy === 'unknown' ? ('unknown' as const) : ('lost' as const) }
+    const dead = r.busy
+    // Only a provably dead holder is ever replaced.
+    if ((await holderProvablyAlive(host, dead)) !== false) return { state: 'lost' as const }
+    const h = await readHolder(host, path)
+    if (!h || h === 'unreadable' || h.token !== dead.token) return { state: 'lost' as const }
+    if ((await holderProvablyAlive(host, h)) !== false) return { state: 'lost' as const }
+    // The dead holder is older than any collection this lock can be guarding: 2 s TTL plus its write.
+    const born = await linkMtimeMs(host, path)
+    const age = born === undefined ? undefined : (await host.now()) - born
+    if (age === undefined || age < SNAPSHOT_TTL_MS) return { state: 'lost' as const }
+    const rm = await unlinkHeld(host, path, h.token).catch((error: unknown) => ({ ok: false as const, error: String(error) }))
+    if (!rm.ok) {
+      host.log(`tmux-agent: snapshot lock recovery refused: ${rm.error}`)
+      return { state: 'lost' as const }
+    }
+    host.log(`tmux-agent: snapshot lock recovered from dead holder pid ${h.pid}`)
     const again = await acquireLock(host, path, holder)
-    return again.ok ? { state: 'recovered', token: again.token } : { state: 'lost' }
-  } finally {
-    recovering = false
+    return again.ok ? { state: 'recovered' as const, token: again.token } : { state: 'lost' as const }
+  })
+  // The section ran but its guard could not be removed (`ran: true`): a lock taken inside it can
+  // never be released, so give it back here. `unlinkHeld` is safe outside a section only for a
+  // token this process just wrote and no other process can be holding or judging (its guard is
+  // still stuck, so every other collector is refused entry).
+  if ('ran' in section) {
+    if (section.value.state === 'won' || section.value.state === 'recovered') {
+      await unlinkHeld(host, path, section.value.token ?? holder.token).catch(() => undefined)
+    }
+    const reason = `the lock's maintenance section ${section.path} stays held (${section.error})`
+    host.log(`tmux-agent: ${reason}; not collecting`)
+    return { state: 'blocked', reason }
   }
+  if ('value' in section) return section.value
+  // The guard itself is held (`busy`). Ordinary contention is one syscall wide: the caller waits.
+  // A guard held by this process (an earlier recovery could not remove it) or by a provably dead
+  // process would make any lock taken now unreleasable, so say so instead of collecting.
+  const busy = section.busy
+  if (typeof busy === 'object') {
+    const alive = await holderProvablyAlive(host, busy)
+    if (alive === false || busy.pid === me.pid) {
+      const who = alive === false ? 'a provably dead process' : 'this process'
+      return { state: 'blocked', reason: `the lock's maintenance section ${section.path} is held by ${who} (pid ${busy.pid}); clear ${section.path} before the next collection` }
+    }
+  }
+  return { state: 'lost' }
 }
 
 async function dropSnapshotLock(host: Host, root: string, token: string): Promise<void> {
@@ -2713,10 +2765,28 @@ export async function sharedSnapshot(host: Host, gate: Gate, root: string, known
       await publish(host, snapshotPathOf(root), JSON.stringify(file), 'snapshot').catch((error: unknown) => {
         host.log(`tmux-agent: could not publish the snapshot: ${String(error)}`)
       })
-      // `snap.revision` is this process's refresh number; the contract number is the file's.
-      return { ...snap, revision: ++snapshotRevision, collectedRevision: collection, source: 'fresh' }
+      // `snap.revision` is this process's refresh counter and restarts at 1 in every process, so two
+      // writers reported the same `revision` for different collections (measured 2026-12-11: both 7).
+      // A fresh view reports the file's collection number, which the lock makes unique across writers.
+      return { ...snap, revision: collection, collectedRevision: collection, source: 'fresh' }
     } finally {
       if (held.token) await dropSnapshotLock(host, root, held.token)
+    }
+  }
+  // A recovery whose maintenance guard stayed behind must not start a collection: the lock it would
+  // take could not then be released. Report it now and on the next call, until the guard is cleared.
+  if (held.state === 'blocked') {
+    // The cached rows stay (a view is better with old rows than none), but the scan says why they
+    // are not this round's: `complete: false` plus the reason, whether or not a file was reused.
+    const cached = await readSnapshotFile(host, root)
+    const file = cached && cached.cwd === host.cwd() ? cached : undefined
+    return {
+      rows: file?.rows ?? [],
+      revision: ++snapshotRevision,
+      collectedRevision: file?.revision ?? 0,
+      collectedAt: file?.collectedAt ?? now,
+      scan: { ...(file ? reusedScan(file) : emptyScan()), complete: false, error: held.reason },
+      source: 'blocked',
     }
   }
   // Another process collects right now: wait for its publish rather than showing last round's file.
