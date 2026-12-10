@@ -801,12 +801,18 @@ export const register: Register = on => {
     // collects hands the result back to the person, which is the gap this mod
     // exists to close. Per-session acks (0.5.2) and owner-only delivery (0.6.0)
     // keep several collectors from duplicating.
+    // The folded header (counts and their age) refreshes once a minute: every poll cost a folded session
+    // ~25 s of CPU per 120 s more than a hidden one (#12, 2026-12-11). The header shows its age.
+    const FOLDED_REFRESH_MS = 60_000
+    let foldedAt = 0
     $.clock.every(POLL_MS, async () => {
       await idNow(() => $.session.id())
       const refreshFolded = panel.folded ? panel.refresh : undefined
       await reconcileOnce(host, gate)
-      // Keep the folded header current at the collector cadence, not the mirror cadence.
-      if (panel.folded && panel.refresh === refreshFolded) void refreshFolded?.()
+      if (panel.folded && panel.refresh === refreshFolded && Date.now() - foldedAt >= FOLDED_REFRESH_MS) {
+        foldedAt = Date.now()
+        void refreshFolded?.()
+      }
     })
     // The heartbeat on its own clock: reconcileOnce joins an in-flight pass, so
     // one pass slower than ORPHAN_MS (stall probes over a busy fleet) stopped the
