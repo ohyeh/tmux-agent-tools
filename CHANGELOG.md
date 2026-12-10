@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.8 - 2026-12-11
+
+- Workers snapshot: a snapshot lock held more than 30 s by a live process is treated as leaked and taken over. A hot reload could drop the collecting activation before it released the lock; the holder was then the live Claude process, so every view stayed on one old snapshot. Checked on state-root copies with the real leaked lock: 40 s old is recovered, 5 s old is left alone.
+- Not verified: run-all-smokes (no tmux on this Mac).
+
 ## v0.57.7 - 2026-12-11
 
 - Workers snapshot: rows reused from the shared snapshot are re-tagged for the reading session. Before, a second session in the same cwd saw the collecting session's workers as its own and hid its own workers. Checked on a state-root copy: the viewer's cached view now equals its own fresh collection.
