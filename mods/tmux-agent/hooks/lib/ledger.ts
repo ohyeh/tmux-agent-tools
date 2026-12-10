@@ -185,8 +185,11 @@ export async function unlinkHeld(host: Host, lock: string, token: string): Promi
   return { ok: false, error: `rm ${lock} failed (exit ${r.exitCode}${r.stderr.trim() ? `: ${r.stderr.trim()}` : ''})` }
 }
 
-const RELEASE_TRIES = 20
-const RELEASE_WAIT_S = '0.05'
+// Waiting collectors enter the same section to judge the lock, so under load the holder can lose
+// 20 fixed 50 ms tries in a row and leak the lock (2026-12-11: 3 writers, every later read stale).
+// Retry for about 5 s with a jittered wait so the holder does not keep landing on the same beat.
+const RELEASE_TRIES = 100
+const releaseWait = () => (0.02 + Math.random() * 0.06).toFixed(3)
 
 /**
  * `ok: false` without `left`: nothing was removed (refused, section busy, or `rm` failed).
@@ -228,7 +231,7 @@ export async function releaseLock(host: Host, lock: string, token: string): Prom
       return { ok: false, error: m.value.ok ? m.error : `${m.value.error}; ${m.error}`, left: m.path }
     }
     if (m.busy === 'unknown' || m.busy === 'unreadable') break
-    await op(host, ['sleep', RELEASE_WAIT_S])
+    await op(host, ['sleep', releaseWait()])
   }
   host.log(`tmux-agent: could not enter the maintenance section ${lock}.unlock; ${lock} stays held`)
   return { ok: false, error: `could not enter ${lock}.unlock` }
