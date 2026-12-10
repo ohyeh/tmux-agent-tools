@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.9 - 2026-12-11
+
+- Locks: a holder releasing a lock keeps retrying for about 5 s, with a jittered wait, while other collectors hold its maintenance section. Before, it gave up after about 1 s under three concurrent writers and leaked the snapshot lock, so every later read was stale. Checked: 10 rounds of 3 writers x 9 reads on state-root copies, 0 stale.
+- Not verified: run-all-smokes (no tmux on this Mac).
+
 ## v0.57.8 - 2026-12-11
 
 - Workers snapshot: a snapshot lock held more than 30 s by a live process is treated as leaked and taken over. A hot reload could drop the collecting activation before it released the lock; the holder was then the live Claude process, so every view stayed on one old snapshot. Checked on state-root copies with the real leaked lock: 40 s old is recovered, 5 s old is left alone.
