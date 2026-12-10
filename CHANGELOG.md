@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.4 - 2026-12-11
+
+- Workers: the band, the TUI and the dashboard/commander share one ledger snapshot (`.snapshot.json`, 2 s TTL) instead of each reading the ledger (75d561f). The folded band stops fast reads (ca5f5b8); the popup stays closed on session start (de23d4f); the TUI draws rows and the status line from the same snapshot (7556097).
+- Why this release: these fixes sat on main under version 0.57.3, so `claude plugin update` reported "already at the latest version" and kept the old hook files.
+
 - Mod: `mcp__tmux-agent__assign` reads the profile's `heuristic_family` when its `bin` is not a proven program name. A profile whose `bin` is a wrapper of claude or codex and that says `heuristic_family=claude` (or `codex`) now starts on hc and shows in herdr, instead of falling back to tmux. A `generic` family or none still falls back. The `codex` `--no-daemon` flag follows the same resolved family. Before, the list matched the `bin` name only, so a wrapper of claude on PATH never reached hc. A `bin` given as an absolute path still falls back to tmux (the PATH lookup does not take one).
 - Verified (2026-12-08, working tree loaded with `claude --plugin-dir mods/tmux-agent`, installed mod switched off for that launch only): `assign` with a profile of `bin=<claude wrapper on PATH>` and `heuristic_family=claude` returned `launched "…" as hc t…, backend hc … a tab in the Herdr space "workers"`, and the worker answered its probe line on its pinned model. A profile with `bin=claude` still went to hc and answered.
 - Not verified: the same `assign` through an installed release; `heuristic_family=codex` on a wrapper.
