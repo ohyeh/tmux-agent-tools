@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.7 - 2026-12-11
+
+- Workers snapshot: rows reused from the shared snapshot are re-tagged for the reading session. Before, a second session in the same cwd saw the collecting session's workers as its own and hid its own workers. Checked on a state-root copy: the viewer's cached view now equals its own fresh collection.
+- Not verified: run-all-smokes (no tmux on this Mac).
+
 ## v0.57.6 - 2026-12-11
 
 - Workers snapshot: a writer killed while holding `.snapshot.lock` is now recovered by the next collector (the lock age is read from the link itself; before, a dead holder left every view `stale`). A fresh view's `revision` is the collection number stored in the snapshot file, so two writer processes no longer report the same number for different collections. A view blocked by a dead process's maintenance guard reports `complete: false` with the guard path.
