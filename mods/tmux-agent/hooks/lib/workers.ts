@@ -2629,21 +2629,25 @@ async function takeSnapshotLock(host: Host, root: string): Promise<{ state: 'won
     if (r.ok) return { state: 'won' as const, token: r.token }
     if (r.busy === 'unknown' || r.busy === 'unreadable') return { state: r.busy === 'unknown' ? ('unknown' as const) : ('lost' as const) }
     const dead = r.busy
-    // Only a provably dead holder is ever replaced.
-    if ((await holderProvablyAlive(host, dead)) !== false) return { state: 'lost' as const }
     const h = await readHolder(host, path)
     if (!h || h === 'unreadable' || h.token !== dead.token) return { state: 'lost' as const }
-    if ((await holderProvablyAlive(host, h)) !== false) return { state: 'lost' as const }
-    // The dead holder is older than any collection this lock can be guarding: 2 s TTL plus its write.
     const born = await linkMtimeMs(host, path)
     const age = born === undefined ? undefined : (await host.now()) - born
-    if (age === undefined || age < SNAPSHOT_TTL_MS) return { state: 'lost' as const }
+    if (age === undefined) return { state: 'lost' as const }
+    // A dead holder is replaced once it is older than any collection it can be guarding (2 s TTL plus
+    // its write). A live holder is replaced only past SNAPSHOT_MAX_HOLD_MS: a collection takes under a
+    // second, so a lock that old was leaked, e.g. by a mod activation a hot reload dropped before its
+    // `finally` ran. The holder pid is then the live Claude process, which never dies (2026-12-11:
+    // every view of the session stuck on one file for 5 minutes).
+    const alive = await holderProvablyAlive(host, h)
+    const leaked = age >= SNAPSHOT_MAX_HOLD_MS
+    if (!leaked && (alive !== false || age < SNAPSHOT_TTL_MS)) return { state: 'lost' as const }
     const rm = await unlinkHeld(host, path, h.token).catch((error: unknown) => ({ ok: false as const, error: String(error) }))
     if (!rm.ok) {
       host.log(`tmux-agent: snapshot lock recovery refused: ${rm.error}`)
       return { state: 'lost' as const }
     }
-    host.log(`tmux-agent: snapshot lock recovered from dead holder pid ${h.pid}`)
+    host.log(`tmux-agent: snapshot lock recovered from ${leaked && alive !== false ? 'a leaked' : 'dead'} holder pid ${h.pid} (held ${Math.round(age / 1000)} s)`)
     const again = await acquireLock(host, path, holder)
     return again.ok ? { state: 'recovered' as const, token: again.token } : { state: 'lost' as const }
   })
@@ -2700,6 +2704,9 @@ async function readSnapshotFile(host: Host, root: string): Promise<SnapshotFile 
 
 /** How long a view waits for the process that holds the lock to publish (dot, 2026-12-09: same round, same revision). */
 const SNAPSHOT_WAIT_MS = 1_500
+
+/** A live holder past this age leaked the lock: a collection takes well under a second. */
+const SNAPSHOT_MAX_HOLD_MS = 30_000
 
 /**
  * Read the file the current holder is about to publish: wait out the lock, then take the file it
