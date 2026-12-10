@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.6 - 2026-12-11
+
+- Workers snapshot: a writer killed while holding `.snapshot.lock` is now recovered by the next collector (the lock age is read from the link itself; before, a dead holder left every view `stale`). A fresh view's `revision` is the collection number stored in the snapshot file, so two writer processes no longer report the same number for different collections. A view blocked by a dead process's maintenance guard reports `complete: false` with the guard path.
+- Checked on real processes against copies of the real state root (kill -9 of the writer, two concurrent writers, `hc ls` failure shown as `hc ?`). Not verified: run-all-smokes (no tmux on this Mac), two-cwd and owner/viewer isolation.
+
 ## v0.57.5 - 2026-12-11
 
 - Mod: the workers panel opens again at session start and after a reload, folded, unless the person hid it in that session (`[ hide ]`). Reverts de23d4f, which removed that open with the title "keep popup closed on session start"; the README and the #11 acceptance both say the folded title bar is there from the start. Collection and heartbeat were not affected.
