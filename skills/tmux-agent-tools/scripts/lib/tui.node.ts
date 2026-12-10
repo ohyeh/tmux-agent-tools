@@ -88,7 +88,7 @@ import {
   MIRROR_PROBE_MS,
   fitWorker,
   exactSessionTarget,
-  observeRows,
+  observeView,
   sweepStalls,
   claimTui,
   releaseTui,
@@ -2164,17 +2164,16 @@ export async function runTui(options: TuiOptions = {}): Promise<number> {
   const rowsFlight: Flight = { running: false, queued: false }
   const sweepFlight: Flight = { running: false, queued: false }
   let live: Scan['visible'] = []
-  const applyRows = async (scanned?: Scan): Promise<void> => {
-    // The rows are read first: `state` is taken after the await, so a late hc get that landed meanwhile is not overwritten.
-    // `scanned` already came from the shared snapshot; asking the file again is one read, not a scan.
-    const rows = await panelRows(host, gate, root)
+  const applyRows = async (observed?: Awaited<ReturnType<typeof panelRows>>): Promise<void> => {
+    const rows = observed ?? await panelRows(host, gate, root)
+    // Read state after the await so intervening HC updates are not lost.
     state = applyRowsTick(state, rows)
   }
   const runRows = async (): Promise<boolean> => {
-    const scanned = root ? await observeRows(host, gate, root) : undefined
-    if (scanned) live = scanned.visible
+    const view = root ? await observeView(host, gate, root) : undefined
+    if (view) live = view.scan.visible
     state.loadError = root ? gate.viewError : 'no state root (TMUX_AGENT_DIR, XDG_STATE_HOME and HOME are all unset)'
-    const [, herdr] = await Promise.all([applyRows(scanned), herdrNow()])
+    const [, herdr] = await Promise.all([applyRows(view?.rows), herdrNow()])
     state = applyHerdrTick(state, herdr)
     fillHcInfo(herdr)
     return true

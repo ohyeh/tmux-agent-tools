@@ -3264,14 +3264,18 @@ export async function recoverUnsent(host: Host, dirs: readonly string[]): Promis
  * `observeRows` is health, scan and projects. It never probes panes (C13).
  * `sweepStalls` is that probe. It returns its scan, so a rows job reads the ledger once.
  */
-export async function observeRows(host: Host, gate: Gate, root: string): Promise<Scan> {
+export async function observeView(host: Host, gate: Gate, root: string): Promise<SharedSnapshot> {
   const me = host.owner()
   gate.viewHealth = me ? await readActHealth(host, v3Of(root), me, await host.now()) : { kind: 'none' }
   // The shared file is this view's only ledger read: a scan here would duplicate the collection
   // that another entry already published, which is what #16 was sent back for.
   const snap = await sharedSnapshot(host, gate, root)
   gate.viewError = snap.scan.complete ? undefined : (snap.scan.error ?? 'some worker records could not be read (see the log)')
-  return snap.scan
+  return snap
+}
+
+export async function observeRows(host: Host, gate: Gate, root: string): Promise<Scan> {
+  return (await observeView(host, gate, root)).scan
 }
 
 /** View stall sweep: `flagStalls` with wakes off. A rows job must not call this (C13). */
