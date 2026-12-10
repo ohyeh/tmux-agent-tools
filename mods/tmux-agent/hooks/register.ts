@@ -803,7 +803,10 @@ export const register: Register = on => {
     // keep several collectors from duplicating.
     $.clock.every(POLL_MS, async () => {
       await idNow(() => $.session.id())
+      const refreshFolded = panel.folded ? panel.refresh : undefined
       await reconcileOnce(host, gate)
+      // Keep the folded header current at the collector cadence, not the mirror cadence.
+      if (panel.folded && panel.refresh === refreshFolded) void refreshFolded?.()
     })
     // The heartbeat on its own clock: reconcileOnce joins an in-flight pass, so
     // one pass slower than ORPHAN_MS (stall probes over a busy fleet) stopped the
@@ -1281,6 +1284,7 @@ export const register: Register = on => {
             onPress: () => {
               panel.folded = !panel.folded
               $.ui.invalidate('ui.render')
+              if (!panel.folded) void panel.refresh?.()
               const w = world
               if (w) void w.storeSet(FOLD_KEY, panel.folded ? 'folded' : 'open').catch(err => w.log(`tmux-agent: fold not saved: ${String(err)}`))
             },
@@ -1755,7 +1759,7 @@ export const register: Register = on => {
     // A slow or stuck rows read never skips the mirror, and a capture in flight
     // never skips the rows. Each is single-flight on its own.
     panel.timer = every(MIRROR_MS, async () => {
-      if (!panel.open || panel.generation !== mine) return
+      if (!panel.open || panel.generation !== mine || panel.folded) return
       const paint = () => {
         if (panel.open && panel.generation === mine) redraw()
       }
