@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.57.11 - 2026-12-11
+
+- Reuse worker session lookup, snapshot formatting, command error handling, and Node version checks across entry points.
+
 ## v0.57.10 - 2026-12-11
 
 - Workers band: a folded band refreshes its header once a minute instead of after every 10 s collector pass. Same load on 0.57.9: folded 52 s CPU per 120 s, hidden 28 s, and the same session hidden 24 s (#12).
