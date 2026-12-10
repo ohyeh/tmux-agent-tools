@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.57.10 - 2026-12-11
+
+- Workers band: a folded band refreshes its header once a minute instead of after every 10 s collector pass. Same load on 0.57.9: folded 52 s CPU per 120 s, hidden 28 s, and the same session hidden 24 s (#12).
+
 ## v0.57.9 - 2026-12-11
 
 - Locks: a holder releasing a lock keeps retrying for about 5 s, with a jittered wait, while other collectors hold its maintenance section. Before, it gave up after about 1 s under three concurrent writers and leaked the snapshot lock, so every later read was stale. Checked: 10 rounds of 3 writers x 9 reads on state-root copies, 0 stale.
