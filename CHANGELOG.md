@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.57.5 - 2026-12-11
+
+- Mod: the workers panel opens again at session start and after a reload, folded, unless the person hid it in that session (`[ hide ]`). Reverts de23d4f, which removed that open with the title "keep popup closed on session start"; the README and the #11 acceptance both say the folded title bar is there from the start. Collection and heartbeat were not affected.
+- Not verified: the run-all-smokes suite (this Mac has no tmux); the reopen after `/reload-plugins` is checked live after install.
+
 ## v0.57.4 - 2026-12-11
 
 - Workers: the band, the TUI and the dashboard/commander share one ledger snapshot (`.snapshot.json`, 2 s TTL) instead of each reading the ledger (75d561f). The folded band stops fast reads (ca5f5b8); the popup stays closed on session start (de23d4f); the TUI draws rows and the status line from the same snapshot (7556097).
