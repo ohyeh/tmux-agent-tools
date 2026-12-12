@@ -26,10 +26,9 @@ native_code_review  -> Codex in-process sub-agent; no external CLI
 Names use lowercase ASCII snake case. The proxy brief follows
 `delegation-templates` (GOAL / MODEL / ACCEPTANCE / REPORT) and passes
 `model-dispatch.md`. On Claude Code use `general-purpose` on `sonnet`. On Codex
-prefer `gpt-5.6-luna` for shell supervision and progress summarization, fall
-back to `gpt-5.6-terra` when luna is unavailable, and use `gpt-5.6-sol` only
-when the proxy task itself needs frontier reasoning. Include this hard
-boundary:
+use the current Luna model and effort allowed by model-dispatch for routine
+supervision. If unavailable, follow the approved seat policy. Never switch
+models silently. Include this hard boundary:
 
 ```text
 Supervise exactly the named external CLI worker. Do not edit the target work
