@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- MCP server for Codex and Cursor: rebuilt with updated packages; `npm audit` goes from 10 known vulnerabilities to 0. Same five tools.
+
 ## v0.57.11 - 2026-12-11
 
 - Reuse worker session lookup, snapshot formatting, command error handling, and Node version checks across entry points.
